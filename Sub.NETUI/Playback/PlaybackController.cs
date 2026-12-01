@@ -16,7 +16,11 @@ public sealed class PlaybackController : IPlaybackService, IDisposable
     private readonly SubsonicClient _subsonicClient;
     private readonly SemaphoreSlim _gate = new(1, 1);
     private readonly Timer _progressTimer;
+    private readonly object _dispatchLock = new();
+    private Task _dispatchTail = Task.CompletedTask;
     private Uri? _artworkUri;
+    private Uri? _preloadedUri;
+    private Uri? _currentStreamUri;
     private int _cuedIndex = -1;
     private TimeSpan _lastPosition;
     private TimeSpan? _lastDuration;
@@ -42,6 +46,8 @@ public sealed class PlaybackController : IPlaybackService, IDisposable
             Timeout.InfiniteTimeSpan);
 
         _audioPlayer.TrackEnded += OnTrackEnded;
+        _audioPlayer.PreloadedTrackStarted += OnPreloadedTrackStarted;
+        _audioPlayer.TrackFailed += OnTrackFailed;
         _mediaSession.PlayPauseRequested += OnMediaPlayPauseRequested;
         _mediaSession.PlayRequested += OnMediaPlayRequested;
         _mediaSession.PauseRequested += OnMediaPauseRequested;
@@ -169,6 +175,7 @@ public sealed class PlaybackController : IPlaybackService, IDisposable
         return RunAsync(async () =>
         {
             StopProgressTimer();
+            _preloadedUri = null;
             await _audioPlayer.StopAsync();
             _resumePosition = null;
             _lastPosition = TimeSpan.Zero;
@@ -216,6 +223,8 @@ public sealed class PlaybackController : IPlaybackService, IDisposable
 
         _disposed = true;
         _audioPlayer.TrackEnded -= OnTrackEnded;
+        _audioPlayer.PreloadedTrackStarted -= OnPreloadedTrackStarted;
+        _audioPlayer.TrackFailed -= OnTrackFailed;
         _mediaSession.PlayPauseRequested -= OnMediaPlayPauseRequested;
         _mediaSession.PlayRequested -= OnMediaPlayRequested;
         _mediaSession.PauseRequested -= OnMediaPauseRequested;
@@ -249,15 +258,16 @@ public sealed class PlaybackController : IPlaybackService, IDisposable
         }
 
         StopProgressTimer();
+        _preloadedUri = null;
         _resumePosition = null;
         _lastPosition = startPosition;
         _lastDuration = null;
         _progress = new PlaybackProgress(startPosition, null);
+        Uri streamUri = _subsonicClient.BuildStreamUri(song.Id, _audioPlayer.GetStreamFormat(song));
+        _currentStreamUri = streamUri;
         try
         {
-            await _audioPlayer.PlayAsync(
-                _subsonicClient.BuildStreamUri(song.Id, _audioPlayer.GetStreamFormat(song)),
-                startPosition);
+            await _audioPlayer.PlayAsync(streamUri, startPosition);
         }
         catch (Exception exception) when (exception is InvalidOperationException or IOException
                                               or TimeoutException or System.ComponentModel.Win32Exception)
@@ -272,6 +282,25 @@ public sealed class PlaybackController : IPlaybackService, IDisposable
         _mediaSession.UpdatePlaybackState(PlaybackState.Playing);
         Publish(new PlaybackSnapshot(song, PlaybackState.Playing, null));
         StartProgressTimer();
+        await PreloadNextAsync();
+    }
+
+    // Gapless playback: the player starts the next track by itself and reports it through PreloadedTrackStarted.
+    private async Task PreloadNextAsync()
+    {
+        int nextIndex = _queue.CurrentIndex + 1;
+        Song? next = nextIndex < _queue.Tracks.Count ? _queue.Tracks[nextIndex] : null;
+        Uri? streamUri = next is null ? null : _subsonicClient.BuildStreamUri(next.Id, _audioPlayer.GetStreamFormat(next));
+
+        // Set first: the player may switch to the stream before PreloadAsync returns.
+        _preloadedUri = streamUri;
+        try
+        {
+            await _audioPlayer.PreloadAsync(streamUri);
+        }
+        catch (Exception exception) when (exception is InvalidOperationException or IOException or TimeoutException)
+        {
+        }
     }
 
     private async Task SetPausedAsync(bool paused)
@@ -333,6 +362,48 @@ public sealed class PlaybackController : IPlaybackService, IDisposable
         });
     }
 
+    private void OnPreloadedTrackStarted(object? sender, Uri streamUri)
+    {
+        Dispatch(async () =>
+        {
+            // A newer command (next, previous, stop, a new queue) replaced the preloaded stream in the meantime.
+            if (!ReferenceEquals(streamUri, _preloadedUri) || _queue.StartAt(_queue.CurrentIndex + 1) is not { } song)
+            {
+                return;
+            }
+
+            _preloadedUri = null;
+            _currentStreamUri = streamUri;
+            _lastPosition = TimeSpan.Zero;
+            _lastDuration = null;
+            _progress = new PlaybackProgress(TimeSpan.Zero, null);
+            PlaybackState state = _audioPlayer.IsPaused ? PlaybackState.Paused : PlaybackState.Playing;
+            _mediaSession.UpdateTrack(song, _artworkUri);
+            _mediaSession.UpdatePlaybackState(state);
+            Publish(new PlaybackSnapshot(song, state, null));
+            await PreloadNextAsync();
+        });
+    }
+
+    private void OnTrackFailed(object? sender, Uri streamUri)
+    {
+        Dispatch(() =>
+        {
+            // Ignore failures of streams that a newer command already replaced.
+            if (ReferenceEquals(streamUri, _currentStreamUri))
+            {
+                StopProgressTimer();
+                _preloadedUri = null;
+                _lastPosition = TimeSpan.Zero;
+                _mediaSession.UpdatePlaybackState(PlaybackState.Stopped);
+                string title = _current.Track?.Title ?? "the track";
+                Publish(new PlaybackSnapshot(_current.Track, PlaybackState.Stopped, $"Could not play {title}."));
+            }
+
+            return Task.CompletedTask;
+        });
+    }
+
     private async Task UpdateProgressAsync()
     {
         if (_disposed || !await _gate.WaitAsync(0))
@@ -384,9 +455,15 @@ public sealed class PlaybackController : IPlaybackService, IDisposable
         }
     }
 
+    // Player events are handled one after another, in the order the player raised them.
     private void Dispatch(Func<Task> command)
     {
-        _ = Task.Run(() => RunAsync(command));
+        lock (_dispatchLock)
+        {
+            _dispatchTail = _dispatchTail
+                .ContinueWith(_ => RunAsync(command), CancellationToken.None, TaskContinuationOptions.None, TaskScheduler.Default)
+                .Unwrap();
+        }
     }
 
     private void Publish(PlaybackSnapshot snapshot)

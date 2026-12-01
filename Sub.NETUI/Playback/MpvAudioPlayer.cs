@@ -13,7 +13,7 @@ public sealed class MpvAudioPlayer : IAudioPlayer
 {
     private readonly SemaphoreSlim _lifecycleGate = new(1, 1);
     private readonly SemaphoreSlim _writeGate = new(1, 1);
-    private readonly ConcurrentDictionary<int, TaskCompletionSource<JsonElement>> _pendingCommands = new();
+    private readonly ConcurrentDictionary<int, PendingCommand> _pendingCommands = new();
     private Process? _process;
     private Stream? _ipcStream;
     private CancellationTokenSource? _readerCancellation;
@@ -22,7 +22,16 @@ public sealed class MpvAudioPlayer : IAudioPlayer
     private int _requestId;
     private bool _disposed;
 
+    // Only the IPC reader loop changes these, so they follow mpv's own order of replies and events.
+    private long? _currentEntryId;
+    private Uri? _currentStreamUri;
+    private PreloadedEntry? _preloaded;
+
     public event EventHandler? TrackEnded;
+
+    public event EventHandler<Uri>? PreloadedTrackStarted;
+
+    public event EventHandler<Uri>? TrackFailed;
 
     public bool IsPlaying { get; private set; }
 
@@ -42,16 +51,46 @@ public sealed class MpvAudioPlayer : IAudioPlayer
                 await StartPlayerAsync(cancellationToken);
             }
 
-            // "start" applies to every file loaded afterwards, so it is set on each load.
-            string start = Math.Max(0, startPosition.TotalSeconds).ToString("0.###", CultureInfo.InvariantCulture);
-            await SendCommandAsync(["set_property", "start", start], cancellationToken);
-            await SendCommandAsync(["loadfile", streamUri.AbsoluteUri, "replace"], cancellationToken);
+            string? options = startPosition > TimeSpan.Zero
+                ? $"start={startPosition.TotalSeconds.ToString("0.###", CultureInfo.InvariantCulture)}"
+                : null;
+            await SendLoadFileAsync(
+                streamUri,
+                "replace",
+                options,
+                response =>
+                {
+                    _currentEntryId = GetEntryId(response);
+                    _currentStreamUri = streamUri;
+                    _preloaded = null;
+                },
+                cancellationToken);
             IsPlaying = true;
             IsPaused = false;
         }
         finally
         {
             _lifecycleGate.Release();
+        }
+    }
+
+    public async Task PreloadAsync(Uri? streamUri, CancellationToken cancellationToken = default)
+    {
+        if (!IsPlaying || _ipcStream is null)
+        {
+            return;
+        }
+
+        // "playlist-clear" keeps the file that is playing and drops anything queued after it.
+        await SendCommandAsync(["playlist-clear"], cancellationToken, _ => _preloaded = null);
+        if (streamUri is not null)
+        {
+            await SendLoadFileAsync(
+                streamUri,
+                "append",
+                null,
+                response => _preloaded = GetEntryId(response) is { } entryId ? new PreloadedEntry(entryId, streamUri) : null,
+                cancellationToken);
         }
     }
 
@@ -74,7 +113,15 @@ public sealed class MpvAudioPlayer : IAudioPlayer
             return;
         }
 
-        await SendCommandAsync(["stop"], cancellationToken);
+        await SendCommandAsync(
+            ["stop"],
+            cancellationToken,
+            _ =>
+            {
+                _currentEntryId = null;
+                _currentStreamUri = null;
+                _preloaded = null;
+            });
         IsPlaying = false;
         IsPaused = false;
     }
@@ -128,6 +175,7 @@ public sealed class MpvAudioPlayer : IAudioPlayer
         startInfo.ArgumentList.Add("--terminal=no");
         startInfo.ArgumentList.Add("--demuxer-max-bytes=8MiB");
         startInfo.ArgumentList.Add("--demuxer-max-back-bytes=2MiB");
+        startInfo.ArgumentList.Add("--prefetch-playlist=yes");
         startInfo.ArgumentList.Add($"--input-ipc-server={_ipcAddress}");
         if (OperatingSystem.IsMacOS())
         {
@@ -224,20 +272,14 @@ public sealed class MpvAudioPlayer : IAudioPlayer
         throw new TimeoutException("mpv did not open its IPC channel within five seconds.");
     }
 
-    private async Task<JsonElement> SendCommandAsync(object?[] arguments, CancellationToken cancellationToken)
+    private Task<JsonElement> SendCommandAsync(
+        object?[] arguments,
+        CancellationToken cancellationToken,
+        Action<JsonElement>? onSuccess = null)
     {
-        Stream stream = _ipcStream ?? throw new InvalidOperationException("mpv is not connected.");
-        int id = Interlocked.Increment(ref _requestId);
-        var completion = new TaskCompletionSource<JsonElement>(TaskCreationOptions.RunContinuationsAsynchronously);
-        _pendingCommands[id] = completion;
-
-        try
-        {
-            var buffer = new ArrayBufferWriter<byte>();
-            using (var writer = new Utf8JsonWriter(buffer))
+        return SendAsync(
+            writer =>
             {
-                writer.WriteStartObject();
-                writer.WritePropertyName("command");
                 writer.WriteStartArray();
                 foreach (object? argument in arguments)
                 {
@@ -258,6 +300,55 @@ public sealed class MpvAudioPlayer : IAudioPlayer
                 }
 
                 writer.WriteEndArray();
+            },
+            cancellationToken,
+            onSuccess);
+    }
+
+    // Named arguments keep per-file options working across mpv versions, whose positional "loadfile" arguments changed.
+    private Task<JsonElement> SendLoadFileAsync(
+        Uri streamUri,
+        string flags,
+        string? options,
+        Action<JsonElement> onSuccess,
+        CancellationToken cancellationToken)
+    {
+        return SendAsync(
+            writer =>
+            {
+                writer.WriteStartObject();
+                writer.WriteString("name", "loadfile");
+                writer.WriteString("url", streamUri.AbsoluteUri);
+                writer.WriteString("flags", flags);
+                if (options is not null)
+                {
+                    writer.WriteString("options", options);
+                }
+
+                writer.WriteEndObject();
+            },
+            cancellationToken,
+            onSuccess);
+    }
+
+    private async Task<JsonElement> SendAsync(
+        Action<Utf8JsonWriter> writeCommand,
+        CancellationToken cancellationToken,
+        Action<JsonElement>? onSuccess)
+    {
+        Stream stream = _ipcStream ?? throw new InvalidOperationException("mpv is not connected.");
+        int id = Interlocked.Increment(ref _requestId);
+        var completion = new TaskCompletionSource<JsonElement>(TaskCreationOptions.RunContinuationsAsynchronously);
+        _pendingCommands[id] = new PendingCommand(completion, onSuccess);
+
+        try
+        {
+            var buffer = new ArrayBufferWriter<byte>();
+            using (var writer = new Utf8JsonWriter(buffer))
+            {
+                writer.WriteStartObject();
+                writer.WritePropertyName("command");
+                writeCommand(writer);
                 writer.WriteNumber("request_id", id);
                 writer.WriteEndObject();
             }
@@ -275,9 +366,9 @@ public sealed class MpvAudioPlayer : IAudioPlayer
             }
 
             JsonElement response = await completion.Task.WaitAsync(TimeSpan.FromSeconds(5), cancellationToken);
-            if (response.TryGetProperty("error", out JsonElement error) && error.GetString() != "success")
+            if (!IsSuccess(response))
             {
-                throw new InvalidOperationException($"mpv rejected the command: {error.GetString()}");
+                throw new InvalidOperationException($"mpv rejected the command: {response.GetProperty("error").GetString()}");
             }
 
             return response;
@@ -305,18 +396,20 @@ public sealed class MpvAudioPlayer : IAudioPlayer
                 JsonElement root = document.RootElement;
                 if (root.TryGetProperty("request_id", out JsonElement requestId) &&
                     requestId.TryGetInt32(out int id) &&
-                    _pendingCommands.TryGetValue(id, out TaskCompletionSource<JsonElement>? completion))
+                    _pendingCommands.TryGetValue(id, out PendingCommand? command))
                 {
-                    completion.TrySetResult(root.Clone());
+                    JsonElement response = root.Clone();
+                    // Applied before reading the next line, so later events see the state this reply created.
+                    if (IsSuccess(response))
+                    {
+                        command.OnSuccess?.Invoke(response);
+                    }
+
+                    command.Completion.TrySetResult(response);
                 }
-                else if (root.TryGetProperty("event", out JsonElement eventName) &&
-                         eventName.GetString() == "end-file" &&
-                         root.TryGetProperty("reason", out JsonElement reason) &&
-                         reason.GetString() == "eof")
+                else if (root.TryGetProperty("event", out JsonElement eventName))
                 {
-                    IsPlaying = false;
-                    IsPaused = false;
-                    TrackEnded?.Invoke(this, EventArgs.Empty);
+                    HandleEvent(eventName.GetString(), root);
                 }
             }
         }
@@ -329,6 +422,59 @@ public sealed class MpvAudioPlayer : IAudioPlayer
         catch (ObjectDisposedException)
         {
         }
+    }
+
+    private void HandleEvent(string? eventName, JsonElement root)
+    {
+        long? entryId = root.TryGetProperty("playlist_entry_id", out JsonElement entry) && entry.TryGetInt64(out long value)
+            ? value
+            : null;
+        switch (eventName)
+        {
+            case "start-file" when _preloaded is { } preloaded && entryId == preloaded.Id:
+                _currentEntryId = entryId;
+                _currentStreamUri = preloaded.StreamUri;
+                _preloaded = null;
+                PreloadedTrackStarted?.Invoke(this, preloaded.StreamUri);
+                break;
+            // With a preloaded entry, mpv starts it right after this event instead of going idle.
+            case "end-file" when _preloaded is null
+                                 && (entryId is null || _currentEntryId is null || entryId == _currentEntryId):
+                string? reason = root.TryGetProperty("reason", out JsonElement reasonElement)
+                    ? reasonElement.GetString()
+                    : null;
+                if (reason is "eof" or "error")
+                {
+                    Uri? streamUri = _currentStreamUri;
+                    IsPlaying = false;
+                    IsPaused = false;
+                    if (reason == "eof")
+                    {
+                        TrackEnded?.Invoke(this, EventArgs.Empty);
+                    }
+                    else if (streamUri is not null)
+                    {
+                        TrackFailed?.Invoke(this, streamUri);
+                    }
+                }
+
+                break;
+        }
+    }
+
+    private static long? GetEntryId(JsonElement response)
+    {
+        return response.TryGetProperty("data", out JsonElement data)
+               && data.ValueKind == JsonValueKind.Object
+               && data.TryGetProperty("playlist_entry_id", out JsonElement entry)
+               && entry.TryGetInt64(out long entryId)
+            ? entryId
+            : null;
+    }
+
+    private static bool IsSuccess(JsonElement response)
+    {
+        return !response.TryGetProperty("error", out JsonElement error) || error.GetString() == "success";
     }
 
     private static TimeSpan? ToTimeSpan(JsonElement response)
@@ -416,5 +562,12 @@ public sealed class MpvAudioPlayer : IAudioPlayer
 
         IsPlaying = false;
         IsPaused = false;
+        _currentEntryId = null;
+        _currentStreamUri = null;
+        _preloaded = null;
     }
+
+    private sealed record PendingCommand(TaskCompletionSource<JsonElement> Completion, Action<JsonElement>? OnSuccess);
+
+    private sealed record PreloadedEntry(long Id, Uri StreamUri);
 }

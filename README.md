@@ -94,11 +94,15 @@ Not implemented: Windows (SMTC) and macOS (Now Playing). Other operating systems
 
 The player displays a useful error if `mpv` is missing or cannot start. The progress bar queries `mpv` once per second and stops updating while playback is paused or stopped.
 
+### Gapless playback
+
+With `mpv`, consecutive tracks play without a gap. As soon as a track starts, `PlaybackController` asks the player to preload the next one (`IAudioPlayer.PreloadAsync`): `MpvAudioPlayer` appends it to mpv's playlist with `loadfile ... append`, and `--prefetch-playlist=yes` opens its stream before the current track ends. mpv then switches tracks by itself and the controller follows its `start-file` event (`PreloadedTrackStarted`) instead of loading the next track. Next, previous, stop, and a new queue replace the preloaded track. If mpv cannot load a track (for example, when Navidrome is unreachable), playback stops with "Could not play <track>." instead of staying in the playing state. Formats with exact length information (FLAC, Opus, Vorbis, ALAC, and MP3/AAC with encoder delay and padding tags) are sample-exact; tracks whose sample rate or channel layout differs from the previous one reopen the audio output, as with mpv's default `--gapless-audio=weak`. AVPlayer on macOS does not preload yet and still loads each track when the previous one ends.
+
 ## Architecture
 
 - `Configuration`: runtime settings, environment-variable precedence, and source-generated JSON serialization.
 - `Subsonic`: models, HTTP client, and API errors. Each request creates a random `salt` and the MD5 token required by Subsonic; the same `HttpClient` is reused for the lifetime of the application.
-- `Playback`: track queue, `IAudioPlayer`, and `IMediaSession` contracts. `PlaybackController` owns the queue, player, media session, and progress tracking, and serializes every command. `MpvAudioPlayer` manages a headless process and IPC channel for commands and end-of-track events; `MprisMediaSession` exposes playback to Linux desktop controls over D-Bus. `NavidromeSessionSync` reports now playing, scrobbles, and saves and restores the play queue on the server.
+- `Playback`: track queue, `IAudioPlayer`, and `IMediaSession` contracts. `PlaybackController` owns the queue, player, media session, and progress tracking, and serializes every command. `MpvAudioPlayer` manages a headless process and IPC channel for commands, end-of-track events, and gapless preloading; `MprisMediaSession` exposes playback to Linux desktop controls over D-Bus. `NavidromeSessionSync` reports now playing, scrobbles, and saves and restores the play queue on the server.
 - `Daemon`: `subnetui daemon` mode. `PlaybackDaemon` hosts a `PlaybackController` behind a Unix socket; `DaemonProtocol` defines the JSON-lines commands and events.
 - `UI`: `MainWindow` coordinates views and selection flow; views do not access HTTP directly. `LibraryListPane<T>` keeps typed models and displays their names in a Terminal.Gui `ListView`.
 - `Program`: manual dependency composition (Pure DI), configuration, and Terminal.Gui startup.
