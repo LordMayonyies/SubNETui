@@ -32,7 +32,9 @@ public sealed class SubsonicClient(HttpClient httpClient, AppSettings settings)
     {
         var response = await GetResponseAsync("getArtist", [("id", artistId)], cancellationToken);
         return response.Response!.Artist?.Albums?
-            .OrderBy(album => album.Name, StringComparer.CurrentCultureIgnoreCase)
+            .OrderBy(album => album.Year is > 0 ? 0 : 1)
+            .ThenBy(album => album.Year)
+            .ThenBy(album => album.Name, StringComparer.CurrentCultureIgnoreCase)
             .ToArray() ?? [];
     }
 
@@ -94,6 +96,22 @@ public sealed class SubsonicClient(HttpClient httpClient, AppSettings settings)
         return string.IsNullOrWhiteSpace(coverArtId)
             ? null
             : BuildUri("getCoverArt", [("id", coverArtId)]);
+    }
+
+    public async Task<byte[]> GetCoverArtAsync(
+        string coverArtId,
+        int size,
+        CancellationToken cancellationToken = default)
+    {
+        var uri = BuildUri("getCoverArt", [("id", coverArtId), ("size", size.ToString(CultureInfo.InvariantCulture))]);
+        using var httpResponse = await httpClient.GetAsync(uri, cancellationToken);
+        httpResponse.EnsureSuccessStatusCode();
+        if (httpResponse.Content.Headers.ContentType?.MediaType?.StartsWith("image/", StringComparison.OrdinalIgnoreCase) != true)
+        {
+            throw new SubsonicException("Navidrome did not return an image for the cover art.");
+        }
+
+        return await httpResponse.Content.ReadAsByteArrayAsync(cancellationToken);
     }
 
     private async Task<SubsonicEnvelope> GetResponseAsync(

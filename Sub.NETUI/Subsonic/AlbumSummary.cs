@@ -6,4 +6,6 @@ public sealed record AlbumSummary(
     string? Artist,
     string? ArtistId,
     int SongCount,
-    string? CoverArt);
+    string? CoverArt,
+    int? Year = null,
+    int? Duration = null);

@@ -1,3 +1,4 @@
+using Sub.NETUI.Subsonic;
 using Terminal.Gui.ViewBase;
 using Terminal.Gui.Views;
 
@@ -5,7 +6,9 @@ namespace Sub.NETUI.UI;
 
 internal sealed class NowPlayingPane : View
 {
+    private readonly CoverArtView _coverArt;
     private readonly Label _trackLabel;
+    private readonly Label _albumLabel;
     private readonly Label _timeLabel;
     private readonly ProgressBar _progressBar;
 
@@ -14,25 +17,54 @@ internal sealed class NowPlayingPane : View
         Title = "Now Playing";
         BorderStyle = Terminal.Gui.Drawing.LineStyle.Single;
 
-        _trackLabel = new Label { X = 1, Y = 0, Width = Dim.Fill(2) };
-        _progressBar = new ProgressBar { X = 1, Y = 1, Width = Dim.Fill(2) };
-        _timeLabel = new Label { X = 1, Y = 2, Width = Dim.Fill(2) };
-        Add(_trackLabel, _progressBar, _timeLabel);
+        _coverArt = new CoverArtView
+        {
+            X = 1,
+            Y = 0,
+            Width = Dim.Func(_ => _coverArt!.Image is null ? 0 : Math.Min(Viewport.Height * 2, Viewport.Width / 2), null),
+            Height = Dim.Fill(),
+            Visible = false
+        };
+        var details = new View
+        {
+            X = Pos.Right(_coverArt) + 1,
+            Y = 0,
+            Width = Dim.Fill(1),
+            Height = Dim.Fill()
+        };
+        _trackLabel = new Label { X = 0, Y = 0, Width = Dim.Fill() };
+        _albumLabel = new Label { X = 0, Y = 1, Width = Dim.Fill() };
+        _progressBar = new ProgressBar { X = 0, Y = 2, Width = Dim.Fill() };
+        _timeLabel = new Label { X = 0, Y = 3, Width = Dim.Fill() };
+        details.Add(_trackLabel, _albumLabel, _progressBar, _timeLabel);
+        Add(_coverArt, details);
         SetMessage("Nothing is playing");
     }
 
     public void SetMessage(string message)
     {
         _trackLabel.Text = message;
+        _albumLabel.Text = string.Empty;
         _timeLabel.Text = string.Empty;
+        _progressBar.Fraction = 0;
+        SetCoverArt(null);
+    }
+
+    public void SetTrack(Song track)
+    {
+        _trackLabel.Text = string.IsNullOrEmpty(track.Artist) ? track.Title : $"{track.Artist} — {track.Title}";
+        _albumLabel.Text = track.Year is > 0 && !string.IsNullOrEmpty(track.Album)
+            ? $"{track.Album} ({track.Year})"
+            : track.Album ?? string.Empty;
+        _timeLabel.Text = "00:00 / 00:00";
         _progressBar.Fraction = 0;
     }
 
-    public void SetTrack(string artist, string title)
+    public void SetCoverArt(CoverArtImage? image)
     {
-        _trackLabel.Text = $"{artist} — {title}";
-        _timeLabel.Text = "00:00 / 00:00";
-        _progressBar.Fraction = 0;
+        _coverArt.Image = image;
+        _coverArt.Visible = image is not null;
+        SetNeedsLayout();
     }
 
     public void SetProgress(TimeSpan? position, TimeSpan? duration)

@@ -11,6 +11,7 @@ namespace Sub.NETUI.UI;
 
 internal sealed class MainWindow : Window
 {
+    private const int NowPlayingHeight = 8;
     private readonly IApplication _app;
     private readonly SubsonicClient _subsonicClient;
     private readonly IPlaybackService _playback;
@@ -28,6 +29,8 @@ internal sealed class MainWindow : Window
     private long _lastTrackDigitTimestamp;
     private Uri? _visibleArtworkUri;
     private Song? _displayedTrack;
+    private string? _displayedCoverArtId;
+    private CancellationTokenSource? _coverArtCancellation;
 
     public MainWindow(
         IApplication app,
@@ -59,17 +62,17 @@ internal sealed class MainWindow : Window
         _albumsPane.X = 0;
         _albumsPane.Y = 0;
         _albumsPane.Width = Dim.Fill();
-        _albumsPane.Height = Dim.Percent(38);
+        _albumsPane.Height = Dim.Percent(45);
 
         _tracksPane.X = 0;
         _tracksPane.Y = Pos.Bottom(_albumsPane);
         _tracksPane.Width = Dim.Fill();
-        _tracksPane.Height = Dim.Percent(42);
+        _tracksPane.Height = Dim.Fill(NowPlayingHeight);
 
         _nowPlayingPane.X = 0;
-        _nowPlayingPane.Y = Pos.Bottom(_tracksPane);
+        _nowPlayingPane.Y = Pos.AnchorEnd(NowPlayingHeight);
         _nowPlayingPane.Width = Dim.Fill();
-        _nowPlayingPane.Height = Dim.Fill();
+        _nowPlayingPane.Height = NowPlayingHeight;
 
         rightPane.Add(_albumsPane, _tracksPane, _nowPlayingPane);
 
@@ -107,6 +110,7 @@ internal sealed class MainWindow : Window
         _playback.ShutdownRequested -= OnPlaybackShutdownRequested;
         _artistSelectionCancellation?.Cancel();
         _albumSelectionCancellation?.Cancel();
+        _coverArtCancellation?.Cancel();
     }
 
     private async Task LoadArtistsAsync()
@@ -172,7 +176,7 @@ internal sealed class MainWindow : Window
         _albumsPane.SetItems([]);
         if (!_playback.IsActive)
         {
-            _nowPlayingPane.SetMessage("Select an album to view its tracks");
+            ShowNowPlayingMessage("Select an album to view its tracks");
         }
 
         if (artist is null || _stopping)
@@ -282,7 +286,7 @@ internal sealed class MainWindow : Window
                 _ = _playback.CueAsync(tracks, _tracksPane.SelectedIndex ?? 0, _visibleArtworkUri);
                 if (!_playback.IsActive)
                 {
-                    _nowPlayingPane.SetMessage($"{album.Name} · {tracks.Length} tracks");
+                    ShowNowPlayingMessage($"{album.Name} · {tracks.Length} tracks");
                 }
 
                 _statusBar.SetStatus(tracks.Length == 0 ? "This album has no tracks." : null);
@@ -344,7 +348,8 @@ internal sealed class MainWindow : Window
                 case PlaybackState.Playing or PlaybackState.Paused:
                     if (_displayedTrack != snapshot.Track && snapshot.Track is { } track)
                     {
-                        _nowPlayingPane.SetTrack(track.Artist ?? string.Empty, track.Title);
+                        _nowPlayingPane.SetTrack(track);
+                        LoadCoverArt(track.CoverArt);
                     }
 
                     _displayedTrack = snapshot.Track;
@@ -352,11 +357,62 @@ internal sealed class MainWindow : Window
                     break;
                 default:
                     _displayedTrack = null;
-                    _nowPlayingPane.SetMessage(snapshot.Message ?? "Nothing is playing");
+                    ShowNowPlayingMessage(snapshot.Message ?? "Nothing is playing");
                     _statusBar.SetStatus(null);
                     break;
             }
         });
+    }
+
+    private void ShowNowPlayingMessage(string message)
+    {
+        _coverArtCancellation?.Cancel();
+        _displayedCoverArtId = null;
+        _nowPlayingPane.SetMessage(message);
+    }
+
+    private void LoadCoverArt(string? coverArtId)
+    {
+        if (coverArtId == _displayedCoverArtId)
+        {
+            return;
+        }
+
+        _coverArtCancellation?.Cancel();
+        _coverArtCancellation?.Dispose();
+        _coverArtCancellation = null;
+        _displayedCoverArtId = coverArtId;
+        _nowPlayingPane.SetCoverArt(null);
+        if (string.IsNullOrWhiteSpace(coverArtId))
+        {
+            return;
+        }
+
+        var cancellation = new CancellationTokenSource();
+        _coverArtCancellation = cancellation;
+        _ = LoadCoverArtAsync(coverArtId, cancellation);
+    }
+
+    private async Task LoadCoverArtAsync(string coverArtId, CancellationTokenSource cancellation)
+    {
+        var cancellationToken = cancellation.Token;
+        try
+        {
+            byte[] data = await _subsonicClient.GetCoverArtAsync(coverArtId, 160, cancellationToken);
+            CoverArtImage image = await Task.Run(() => CoverArtImage.Decode(data), cancellationToken);
+            _app.Invoke(() =>
+            {
+                if (!_stopping
+                    && !cancellationToken.IsCancellationRequested
+                    && ReferenceEquals(_coverArtCancellation, cancellation))
+                {
+                    _nowPlayingPane.SetCoverArt(image);
+                }
+            });
+        }
+        catch (Exception)
+        {
+        }
     }
 
     private void OnPlaybackProgressChanged(object? sender, PlaybackProgress progress)

@@ -63,6 +63,8 @@ Native AOT creates a native executable for the runtime specified with `-r`; choo
 
 ## Usage
 
+- The albums pane lists an artist's albums from oldest to newest as `(<year>) <name> - <duration>`.
+- The Now Playing pane shows the current track's artist, title, album, and year next to its cover art, drawn with `▀` half blocks in 24-bit color (`UI/CoverArtView.cs`, decoded with StbImageSharp).
 - Arrow keys: navigate artists, albums, and tracks; focus stays in the list at its beginning or end.
 - `Tab`: switch between the artists, albums, and tracks panes.
 - `Enter` on an artist or album: move to the next pane; `Esc`: return to the previous pane. Arrow keys never switch panes.

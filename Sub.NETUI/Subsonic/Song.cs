@@ -12,4 +12,5 @@ public sealed record Song(
     int? DiscNumber,
     string? AlbumId,
     string? ArtistId,
-    string? CoverArt = null);
+    string? CoverArt = null,
+    int? Year = null);
